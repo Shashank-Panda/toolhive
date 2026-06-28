@@ -164,7 +164,11 @@ func (r *EmbeddingServerReconciler) handleDeletion(
 	}
 
 	if controllerutil.ContainsFinalizer(embedding, embeddingFinalizerName) {
-		r.finalizeEmbeddingServer(ctx, embedding)
+		// If finalization fails, keep the finalizer and requeue so cleanup is
+		// retried; removing it now would finalize deletion with cleanup incomplete.
+		if err := r.finalizeEmbeddingServer(ctx, embedding); err != nil {
+			return ctrl.Result{}, true, err
+		}
 
 		controllerutil.RemoveFinalizer(embedding, embeddingFinalizerName)
 		err := r.Update(ctx, embedding)
@@ -1002,21 +1006,24 @@ func (r *EmbeddingServerReconciler) updateEmbeddingServerStatus(
 	return nil
 }
 
-// finalizeEmbeddingServer performs cleanup before the EmbeddingServer is deleted
-func (r *EmbeddingServerReconciler) finalizeEmbeddingServer(ctx context.Context, embedding *mcpv1beta1.EmbeddingServer) {
+// finalizeEmbeddingServer performs cleanup before the EmbeddingServer is deleted.
+// It returns an error if cleanup fails so the caller keeps the finalizer in place
+// and requeues, ensuring deletion is not finalized while cleanup is incomplete.
+func (r *EmbeddingServerReconciler) finalizeEmbeddingServer(ctx context.Context, embedding *mcpv1beta1.EmbeddingServer) error {
 	ctxLogger := log.FromContext(ctx)
 	ctxLogger.Info("Finalizing EmbeddingServer", "name", embedding.Name)
 
 	// Update status to Terminating
 	embedding.Status.Phase = mcpv1beta1.EmbeddingServerPhaseTerminating
 	if err := r.Status().Update(ctx, embedding); err != nil {
-		ctxLogger.Error(err, "Failed to update EmbeddingServer status to Terminating")
+		return fmt.Errorf("updating EmbeddingServer status to Terminating: %w", err)
 	}
 
 	// Cleanup logic here if needed
 	// For now, Kubernetes will handle cascade deletion of owned resources
 
 	r.Recorder.Eventf(embedding, nil, corev1.EventTypeNormal, "Deleted", "Finalize", "EmbeddingServer has been finalized")
+	return nil
 }
 
 // SetupWithManager sets up the controller with the Manager.

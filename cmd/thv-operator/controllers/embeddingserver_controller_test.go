@@ -18,7 +18,9 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	ctrlutil "github.com/stacklok/toolhive/cmd/thv-operator/pkg/controllerutil"
@@ -511,16 +513,28 @@ func TestStatefulSetNeedsUpdate(t *testing.T) {
 	}
 }
 
+// hasEmbeddingFinalizer reports whether the EmbeddingServer carries the
+// controller's finalizer.
+func hasEmbeddingFinalizer(embedding *mcpv1beta1.EmbeddingServer) bool {
+	for _, f := range embedding.Finalizers {
+		if f == embeddingFinalizerName {
+			return true
+		}
+	}
+	return false
+}
+
 // TestHandleDeletion tests finalizer cleanup
 func TestHandleDeletion(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name            string
-		embedding       *mcpv1beta1.EmbeddingServer
-		expectDone      bool
-		expectError     bool
-		expectFinalizer bool
+		name              string
+		embedding         *mcpv1beta1.EmbeddingServer
+		clientInterceptor interceptor.Funcs
+		expectDone        bool
+		expectError       bool
+		expectFinalizer   bool
 	}{
 		{
 			name: "not being deleted",
@@ -557,6 +571,31 @@ func TestHandleDeletion(t *testing.T) {
 			expectError:     false,
 			expectFinalizer: false,
 		},
+		{
+			name: "being deleted but finalization fails - finalizer retained",
+			embedding: &mcpv1beta1.EmbeddingServer{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "test",
+					Namespace:         testNamespaceDefault,
+					Finalizers:        []string{embeddingFinalizerName},
+					DeletionTimestamp: &metav1.Time{Time: time.Now()},
+				},
+				Spec: mcpv1beta1.EmbeddingServerSpec{
+					Image: "test:latest",
+					Model: "test-model",
+				},
+			},
+			clientInterceptor: interceptor.Funcs{
+				SubResourceUpdate: func(
+					_ context.Context, _ client.Client, _ string, _ client.Object, _ ...client.SubResourceUpdateOption,
+				) error {
+					return fmt.Errorf("simulated status update failure")
+				},
+			},
+			expectDone:      true,
+			expectError:     true,
+			expectFinalizer: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -568,6 +607,7 @@ func TestHandleDeletion(t *testing.T) {
 				WithScheme(scheme).
 				WithRuntimeObjects(tt.embedding).
 				WithStatusSubresource(tt.embedding).
+				WithInterceptorFuncs(tt.clientInterceptor).
 				Build()
 
 			reconciler := &EmbeddingServerReconciler{
@@ -589,7 +629,11 @@ func TestHandleDeletion(t *testing.T) {
 				assert.Equal(t, ctrl.Result{}, result)
 			}
 
-			// Verify finalizer state if not being deleted
+			// Verify finalizer state. For a non-deleted object, read it back from
+			// the store to confirm it was left untouched. For a deleted object,
+			// inspect the in-memory copy that handleDeletion mutates: the finalizer
+			// is removed only after successful finalization, so it must remain when
+			// finalization fails.
 			if tt.embedding.DeletionTimestamp == nil {
 				updatedEmbedding := &mcpv1beta1.EmbeddingServer{}
 				err := fakeClient.Get(context.TODO(), types.NamespacedName{
@@ -598,14 +642,9 @@ func TestHandleDeletion(t *testing.T) {
 				}, updatedEmbedding)
 				require.NoError(t, err)
 
-				hasFinalizer := false
-				for _, f := range updatedEmbedding.Finalizers {
-					if f == embeddingFinalizerName {
-						hasFinalizer = true
-						break
-					}
-				}
-				assert.Equal(t, tt.expectFinalizer, hasFinalizer)
+				assert.Equal(t, tt.expectFinalizer, hasEmbeddingFinalizer(updatedEmbedding))
+			} else {
+				assert.Equal(t, tt.expectFinalizer, hasEmbeddingFinalizer(tt.embedding))
 			}
 		})
 	}
